@@ -1340,9 +1340,11 @@ def _build_citations(
         if key in seen:
             continue
         seen.add(key)
+        raw_printed = str(c.printed_page).strip() if c.printed_page is not None else ""
         citations.append(
             {
                 "page_number": c.page_number,
+                "printed_page": raw_printed or None,
                 "section": (c.section or "").strip(),
                 "subsection": (c.subsection or "").strip(),
                 "score": round(res.score, 3),
@@ -2423,10 +2425,18 @@ def _render_citations(st_mod: Any, citations: List[Dict[str, Any]]) -> None:
     pills: List[str] = []
     icon = _svg_icon("file-text", size=13, stroke="#6e0c1b")
     for c in citations[:MAX_DISPLAY_CITATIONS]:
+        printed = str(c.get("printed_page") or "").strip()
+        doc_label = (
+            f"<span class='klh-citation-page'>Doc {_esc(printed)}</span>"
+            f"<span>&middot;</span>"
+            if printed
+            else ""
+        )
         sub = f" › {_esc(c['subsection'])}" if c.get("subsection") else ""
         pills.append(
             f"<span class='klh-citation'>"
             f"{icon}"
+            f"{doc_label}"
             f"<span class='klh-citation-page'>PDF p. {c['page_number']}</span>"
             f"<span>{_esc(c['section'])}{sub}</span>"
             f"</span>"
@@ -2444,13 +2454,15 @@ def _render_evidence_expander(st_mod: Any, results: List[RetrievalResult]) -> No
     with st_mod.expander(f"Optional: View source evidence ({len(results)} retrieved passages)"):
         for i, res in enumerate(results, start=1):
             c = res.chunk
+            printed = str(c.printed_page).strip() if c.printed_page is not None else ""
+            doc_bit = f"<strong>Doc {_esc(printed)}</strong> &middot; " if printed else ""
             sub = f" › {_esc(c.subsection)}" if c.subsection else ""
             matched = _esc(", ".join(res.matched_terms)) if res.matched_terms else "—"
             _render_html(
                 st_mod,
                 f"<div class='klh-evidence-meta'>"
                 f"<strong>#{i}</strong> &bull; <code>{_esc(c.chunk_id)}</code> &bull; "
-                f"<strong>PDF p. {c.page_number}</strong> &bull; "
+                f"{doc_bit}<strong>PDF p. {c.page_number}</strong> &bull; "
                 f"{_esc(c.section)}{sub}<br/>"
                 f"Relevance score <code>{res.score:.3f}</code> &middot; "
                 f"Word TF-IDF <code>{res.word_score:.3f}</code> &middot; "

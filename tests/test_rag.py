@@ -368,10 +368,19 @@ def test_build_citations_ranks_deduplicates_filters_and_caps_at_two():
     citations = app._build_citations(results, max_citations=2, min_score=0.17)
     assert len(citations) == 2
     assert citations[0]["page_number"] == 27
+    assert citations[0]["printed_page"] == "28"
     assert citations[0]["score"] == 0.65
     assert citations[1]["page_number"] == 11
+    assert citations[1]["printed_page"] == "12"
     assert citations[1]["score"] == 0.51
-    assert "printed_page" not in citations[0]
+
+    # Missing printed_page stays None (never fabricated from PDF page number)
+    no_doc_num = _make_result("c_none", 12, "Attendance", "", 0.40)
+    no_doc_num.chunk.printed_page = None
+    res_none = app._build_citations([no_doc_num], max_citations=2, min_score=0.17)
+    assert len(res_none) == 1
+    assert res_none[0]["page_number"] == 12
+    assert res_none[0]["printed_page"] is None
 
     # When all passages are below relevance threshold, return none
     low_only = [_make_result("c_x", 5, "Registration", "", 0.08)]
@@ -442,7 +451,7 @@ def test_groq_429_rate_limit_no_retries_and_safe_response(rag_index, monkeypatch
     assert len(resp.results) > 0
 
 
-def test_render_citations_shows_sources_heading_without_doc_page_and_caps():
+def test_render_citations_preserves_doc_label_and_caps_at_two():
     captured = []
 
     class DummySt:
@@ -450,18 +459,23 @@ def test_render_citations_shows_sources_heading_without_doc_page_and_caps():
             captured.append(text)
 
     citations = [
-        {"page_number": 11, "section": "Attendance", "subsection": "Condonation"},
-        {"page_number": 27, "section": "FAQs", "subsection": ""},
-        {"page_number": 18, "section": "Promotion", "subsection": ""},
+        {"page_number": 11, "printed_page": "12", "section": "Attendance", "subsection": "Condonation"},
+        {"page_number": 12, "printed_page": None, "section": "Promotion", "subsection": ""},
+        {"page_number": 13, "printed_page": "14", "section": "Evaluation", "subsection": ""},
     ]
     app._render_citations(DummySt(), citations)
     html_out = "\n".join(captured)
     assert "Sources" in html_out
     assert "Source Citations" not in html_out
-    assert "doc p." not in html_out
+    # First source keeps its distinct Doc identifier alongside its PDF page number
+    assert "Doc 12" in html_out
     assert "PDF p. 11" in html_out
-    assert "PDF p. 27" in html_out
-    assert "PDF p. 18" not in html_out
+    # Second source has no printed_page so no Doc label is invented
+    assert "PDF p. 12" in html_out
+    assert "Doc 13" not in html_out
+    # Third source is excluded by the two-source display cap
+    assert "Doc 14" not in html_out
+    assert "PDF p. 13" not in html_out
 
 
 def test_chat_state_preserved_and_single_notice_on_429_failure(monkeypatch):
