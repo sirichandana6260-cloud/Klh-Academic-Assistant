@@ -1,0 +1,13 @@
+# Secrets & environment files (never commit API keys!)
+.streamlit/secrets.toml
+.env
+*.env
+
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# macOS metadata
+.DS_Store
