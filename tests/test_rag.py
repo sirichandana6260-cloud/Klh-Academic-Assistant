@@ -267,7 +267,9 @@ def test_unavailable_ollama_returns_clear_error(rag_index):
     assert resp.error is not None
     assert "ollama" in resp.error.lower() or "connect" in resp.error.lower()
     assert resp.answer == ""
-    assert len(resp.citations) > 0  # retrieved evidence is still available
+    assert resp.sufficient is False
+    assert resp.citations == []
+    assert len(resp.results) > 0  # retrieval diagnostics remain available
 
 
 def test_valid_answer_with_mock_llm_preserves_citations(rag_index):
@@ -283,7 +285,8 @@ def test_valid_answer_with_mock_llm_preserves_citations(rag_index):
     assert resp.error is None
     assert resp.sufficient is True
     assert "85%" in resp.answer
-    assert any(c["page_number"] == 11 for c in resp.citations)
+    assert 1 <= len(resp.citations) <= app.MAX_DISPLAY_CITATIONS
+    assert resp.citations[0]["score"] >= resp.citations[-1]["score"]
     assert resp.model_used == "mock-model"
 
 
@@ -315,8 +318,11 @@ def test_missing_groq_api_key_returns_clear_error(rag_index, monkeypatch):
     )
     assert resp.error is not None
     assert "GROQ_API_KEY" in resp.error
+    assert resp.error_kind == "general"
     assert resp.answer == ""
-    assert len(resp.citations) > 0
+    assert resp.sufficient is False
+    assert resp.citations == []
+    assert len(resp.results) > 0
 
 
 def test_sanitize_error_message_redacts_api_key():
@@ -329,3 +335,181 @@ def test_sanitize_error_message_redacts_api_key():
 def test_default_groq_model_configured():
     assert app.DEFAULT_LLM_PROVIDER == "groq"
     assert app.DEFAULT_GROQ_MODEL in app.GROQ_MODELS
+
+
+def _make_result(chunk_id: str, page: int, section: str, subsection: str, score: float):
+    chunk = app.Chunk(
+        chunk_id=chunk_id,
+        page_number=page,
+        printed_page=str(page + 1),
+        section=section,
+        subsection=subsection,
+        text="Sample regulation text.",
+        search_text="Sample regulation text.",
+    )
+    return app.RetrievalResult(
+        chunk=chunk,
+        score=score,
+        word_score=score,
+        raw_word_score=score,
+        char_score=score,
+        keyword_bonus=0.0,
+    )
+
+
+def test_build_citations_ranks_deduplicates_filters_and_caps_at_two():
+    results = [
+        _make_result("c_low", 18, "Semester Promotion policy", "", 0.12),
+        _make_result("c_dup_1", 11, "Attendance requirements", "Condonation", 0.42),
+        _make_result("c_top", 27, "FAQs", "", 0.65),
+        _make_result("c_dup_2", 11, "  attendance   requirements ", "condonation ", 0.51),
+        _make_result("c_third", 12, "Course-based promotion", "", 0.35),
+    ]
+    citations = app._build_citations(results, max_citations=2, min_score=0.17)
+    assert len(citations) == 2
+    assert citations[0]["page_number"] == 27
+    assert citations[0]["score"] == 0.65
+    assert citations[1]["page_number"] == 11
+    assert citations[1]["score"] == 0.51
+    assert "printed_page" not in citations[0]
+
+    # When all passages are below relevance threshold, return none
+    low_only = [_make_result("c_x", 5, "Registration", "", 0.08)]
+    assert app._build_citations(low_only, max_citations=2, min_score=0.17) == []
+
+
+def test_extract_retry_after_headers():
+    class FakeResp:
+        def __init__(self, headers):
+            self.headers = headers
+
+    class FakeErr(Exception):
+        def __init__(self, headers):
+            self.response = FakeResp(headers)
+
+    assert app._extract_retry_after(FakeErr({"Retry-After": "12"})) == "about 12 seconds"
+    assert app._extract_retry_after(FakeErr({"retry-after": "1"})) == "about 1 second"
+    assert app._extract_retry_after(FakeErr({"x-ratelimit-reset-requests": "1m5s"})) == "about 1 minute 5 seconds"
+    assert app._extract_retry_after(FakeErr({"x-ratelimit-reset-tokens": "450ms"})) == "a few seconds"
+    assert app._extract_retry_after(FakeErr({})) is None
+    assert app._extract_retry_after(Exception("no headers")) is None
+
+
+def test_groq_429_rate_limit_no_retries_and_safe_response(rag_index, monkeypatch):
+    import types
+
+    calls = {"init_kwargs": None, "create_calls": 0}
+
+    class FakeRateLimitError(Exception):
+        def __init__(self):
+            super().__init__("Error code: 429 - raw internal secret gsk_never_show")
+            self.status_code = 429
+            self.response = types.SimpleNamespace(headers={"Retry-After": "15"})
+
+    class FakeGroqClient:
+        def __init__(self, **kwargs):
+            calls["init_kwargs"] = kwargs
+            self.chat = types.SimpleNamespace(
+                completions=types.SimpleNamespace(create=self._create)
+            )
+
+        def _create(self, **kwargs):
+            calls["create_calls"] += 1
+            raise FakeRateLimitError()
+
+    import groq as groq_mod
+
+    monkeypatch.setattr(groq_mod, "Groq", FakeGroqClient)
+    monkeypatch.setattr(groq_mod, "RateLimitError", FakeRateLimitError)
+
+    resp = app.answer_question(
+        rag_index,
+        "What is the minimum attendance requirement for course promotion?",
+        provider="groq",
+        groq_api_key="gsk_never_show",
+    )
+
+    assert calls["init_kwargs"]["max_retries"] == 0
+    assert calls["create_calls"] == 1
+    assert resp.error_kind == "rate_limit"
+    assert resp.retry_after == "about 15 seconds"
+    assert "about 15 seconds" in resp.error
+    assert "gsk_never_show" not in resp.error
+    assert "raw internal" not in resp.error
+    assert resp.sufficient is False
+    assert resp.answer == ""
+    assert resp.citations == []
+    assert len(resp.results) > 0
+
+
+def test_render_citations_shows_sources_heading_without_doc_page_and_caps():
+    captured = []
+
+    class DummySt:
+        def markdown(self, text, unsafe_allow_html=False):
+            captured.append(text)
+
+    citations = [
+        {"page_number": 11, "section": "Attendance", "subsection": "Condonation"},
+        {"page_number": 27, "section": "FAQs", "subsection": ""},
+        {"page_number": 18, "section": "Promotion", "subsection": ""},
+    ]
+    app._render_citations(DummySt(), citations)
+    html_out = "\n".join(captured)
+    assert "Sources" in html_out
+    assert "Source Citations" not in html_out
+    assert "doc p." not in html_out
+    assert "PDF p. 11" in html_out
+    assert "PDF p. 27" in html_out
+    assert "PDF p. 18" not in html_out
+
+
+def test_chat_state_preserved_and_single_notice_on_429_failure(monkeypatch):
+    import types
+    import groq as groq_mod
+    from streamlit.testing.v1 import AppTest
+
+    class FakeRateLimitError(Exception):
+        def __init__(self):
+            super().__init__("Error code: 429")
+            self.status_code = 429
+            self.response = types.SimpleNamespace(headers={"Retry-After": "10"})
+
+    class FakeGroqClient:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(
+                completions=types.SimpleNamespace(create=self._create)
+            )
+
+        def _create(self, **kwargs):
+            raise FakeRateLimitError()
+
+    monkeypatch.setattr(groq_mod, "Groq", FakeGroqClient)
+    monkeypatch.setattr(groq_mod, "RateLimitError", FakeRateLimitError)
+
+    at = AppTest.from_file(str(PROJECT_DIR / "app.py"), default_timeout=20)
+    at.run()
+    assert not at.exception
+
+    # Ask an in-scope question using the Home suggested button
+    sug_btn = next(
+        b for b in at.button if "minimum attendance requirement" in b.label.lower()
+    )
+    sug_btn.click().run()
+
+    assert not at.exception
+    msgs = at.session_state["messages"]
+    assert len(msgs) == 2
+    assert msgs[0]["role"] == "user"
+    assert "minimum attendance requirement" in msgs[0]["content"].lower()
+    assert msgs[1]["role"] == "assistant"
+    assert msgs[1]["error_kind"] == "rate_limit"
+    assert msgs[1]["sufficient"] is False
+    assert msgs[1]["citations"] == []
+    assert "about 10 seconds" in msgs[1]["error"]
+
+    # Verify exactly ONE rate-limit notice card is rendered in the assistant message
+    notice_html = [m.value for m in at.markdown if "Please Wait Before Retrying" in m.value]
+    assert len(notice_html) == 1
+    # Ensure no Sources section is rendered for the failed reply (ignore CSS definition)
+    assert not any("<div class='klh-cite-heading'>" in m.value for m in at.markdown)

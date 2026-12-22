@@ -44,6 +44,7 @@ GROQ_MODELS = [
 ]
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 DEFAULT_TOP_K = 5
+MAX_DISPLAY_CITATIONS = 2
 DEFAULT_RELEVANCE_THRESHOLD = 0.17
 MIN_RAW_WORD_SCORE = 0.10
 
@@ -210,6 +211,8 @@ class AssistantResponse:
     citations: List[Dict[str, Any]]
     model_used: Optional[str] = None
     error: Optional[str] = None
+    error_kind: Optional[str] = None
+    retry_after: Optional[str] = None
     retrieval_time_ms: float = 0.0
     llm_time_ms: float = 0.0
 
@@ -1025,6 +1028,68 @@ def check_groq_status() -> Dict[str, Any]:
     }
 
 
+class GroqRateLimitError(RuntimeError):
+    """Raised on Groq HTTP 429 / RateLimitError with an optional wait hint."""
+
+    def __init__(self, message: str, retry_after: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _extract_retry_after(exc: Any) -> Optional[str]:
+    """Safely extract a human-friendly retry wait hint from a 429 exception."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+
+    lower_headers = {str(k).lower(): str(v).strip() for k, v in dict(headers).items()}
+    raw_val = (
+        lower_headers.get("retry-after")
+        or lower_headers.get("x-ratelimit-reset-requests")
+        or lower_headers.get("x-ratelimit-reset-tokens")
+    )
+    if not raw_val:
+        return None
+
+    # Plain numeric seconds (e.g., "12" or "8.5")
+    try:
+        secs = float(raw_val)
+        if 0 < secs <= 3600:
+            rounded = max(1, int(round(secs)))
+            return f"about {rounded} second" + ("" if rounded == 1 else "s")
+    except ValueError:
+        pass
+
+    # Short Go-style duration (e.g., "12.4s", "1m5s", "350ms")
+    if re.fullmatch(r"\d+(\.\d+)?ms", raw_val):
+        return "a few seconds"
+    m_sec = re.fullmatch(r"(\d+)(?:\.\d+)?s", raw_val)
+    if m_sec:
+        secs = max(1, min(int(m_sec.group(1)), 3600))
+        return f"about {secs} second" + ("" if secs == 1 else "s")
+    m_min = re.fullmatch(r"(\d+)m(?:(\d+)(?:\.\d+)?s)?", raw_val)
+    if m_min:
+        mins = min(int(m_min.group(1)), 60)
+        rem = int(m_min.group(2)) if m_min.group(2) else 0
+        if mins == 0 and rem > 0:
+            return f"about {rem} second" + ("" if rem == 1 else "s")
+        if rem > 0:
+            return f"about {mins} minute" + ("" if mins == 1 else "s") + f" {rem} seconds"
+        return f"about {mins} minute" + ("" if mins == 1 else "s")
+    return None
+
+
+def _build_rate_limit_message(retry_after: Optional[str]) -> str:
+    """Return a short, user-friendly rate-limit notice without leaking internals."""
+    wait_hint = retry_after if retry_after else "a short moment"
+    return (
+        f"The AI service has temporarily reached its usage limit. "
+        f"Please wait {wait_hint} and ask again. "
+        f"Your question and chat history have been kept."
+    )
+
+
 def query_groq(
     model: str,
     question: str,
@@ -1057,7 +1122,8 @@ def query_groq(
         ) from exc
 
     try:
-        client = Groq(api_key=resolved_key, timeout=timeout)
+        # Disable SDK silent retry loops so HTTP 429 is surfaced cleanly once.
+        client = Groq(api_key=resolved_key, timeout=timeout, max_retries=0)
         completion = client.chat.completions.create(
             model=chosen_model,
             messages=[
@@ -1072,8 +1138,10 @@ def query_groq(
             "Groq authentication failed. Verify that `GROQ_API_KEY` in `.streamlit/secrets.toml` is valid."
         ) from exc
     except RateLimitError as exc:
-        raise RuntimeError(
-            "Groq rate limit reached. Please wait a few seconds and ask again."
+        retry_after = _extract_retry_after(exc)
+        raise GroqRateLimitError(
+            _build_rate_limit_message(retry_after),
+            retry_after=retry_after,
         ) from exc
     except NotFoundError as exc:
         raise RuntimeError(
@@ -1088,6 +1156,12 @@ def query_groq(
             "Could not reach the Groq API. Check your internet connection and try again."
         ) from exc
     except Exception as exc:
+        if getattr(exc, "status_code", None) == 429:
+            retry_after = _extract_retry_after(exc)
+            raise GroqRateLimitError(
+                _build_rate_limit_message(retry_after),
+                retry_after=retry_after,
+            ) from exc
         raise RuntimeError(
             f"Groq API error: {_sanitize_error_message(str(exc), resolved_key)}"
         ) from exc
@@ -1240,27 +1314,44 @@ def query_ollama(
     return content
 
 
-def _build_citations(results: List[RetrievalResult]) -> List[Dict[str, Any]]:
-    """Build deduplicated, ordered citation entries from retrieved chunks."""
+def _build_citations(
+    results: List[RetrievalResult],
+    max_citations: int = MAX_DISPLAY_CITATIONS,
+    min_score: float = DEFAULT_RELEVANCE_THRESHOLD,
+) -> List[Dict[str, Any]]:
+    """Return at most `max_citations` distinct, highest-scoring relevant sources.
+
+    Ranks passages by retrieval relevance score descending, excludes passages
+    below `min_score`, and deduplicates by PDF page + section/subsection.
+    """
+    if not results or max_citations <= 0:
+        return []
+
+    ranked = sorted(results, key=lambda r: r.score, reverse=True)
     citations: List[Dict[str, Any]] = []
     seen = set()
-    for res in results:
+    for res in ranked:
+        if res.score < min_score:
+            continue
         c = res.chunk
-        key = (c.page_number, c.section, c.subsection)
+        sec_key = re.sub(r"\s+", " ", (c.section or "").strip().lower())
+        sub_key = re.sub(r"\s+", " ", (c.subsection or "").strip().lower())
+        key = (c.page_number, sec_key, sub_key)
         if key in seen:
             continue
         seen.add(key)
         citations.append(
             {
                 "page_number": c.page_number,
-                "printed_page": c.printed_page,
-                "section": c.section,
-                "subsection": c.subsection,
+                "section": (c.section or "").strip(),
+                "subsection": (c.subsection or "").strip(),
                 "score": round(res.score, 3),
                 "has_embedded_images": c.has_embedded_images,
                 "chunk_id": c.chunk_id,
             }
         )
+        if len(citations) >= max_citations:
+            break
     return citations
 
 
@@ -1313,7 +1404,11 @@ def answer_question(
             retrieval_time_ms=round(retrieval_ms, 1),
         )
 
-    citations = _build_citations(results)
+    citations = _build_citations(
+        results,
+        max_citations=MAX_DISPLAY_CITATIONS,
+        min_score=relevance_threshold,
+    )
 
     # Resolve provider: custom base_url implies explicit Ollama usage for compatibility
     resolved_provider = (
@@ -1344,10 +1439,11 @@ def answer_question(
                     return AssistantResponse(
                         question=cleaned,
                         answer="",
-                        sufficient=True,
+                        sufficient=False,
                         results=results,
-                        citations=citations,
+                        citations=[],
                         error=status["error"],
+                        error_kind="general",
                         retrieval_time_ms=round(retrieval_ms, 1),
                     )
                 chosen_model = status["default_model"]
@@ -1355,13 +1451,14 @@ def answer_question(
                     return AssistantResponse(
                         question=cleaned,
                         answer="",
-                        sufficient=True,
+                        sufficient=False,
                         results=results,
-                        citations=citations,
+                        citations=[],
                         error=(
                             "Ollama is running, but no models are installed. "
                             "Run `ollama pull llama3.2:3b` to install a fast local text model."
                         ),
+                        error_kind="general",
                         retrieval_time_ms=round(retrieval_ms, 1),
                     )
             answer_text = query_ollama(
@@ -1370,15 +1467,29 @@ def answer_question(
                 results=results,
                 base_url=base_url,
             )
+    except GroqRateLimitError as exc:
+        return AssistantResponse(
+            question=cleaned,
+            answer="",
+            sufficient=False,
+            results=results,
+            citations=[],
+            model_used=model or DEFAULT_GROQ_MODEL,
+            error=str(exc),
+            error_kind="rate_limit",
+            retry_after=exc.retry_after,
+            retrieval_time_ms=round(retrieval_ms, 1),
+        )
     except Exception as exc:
         return AssistantResponse(
             question=cleaned,
             answer="",
-            sufficient=True,
+            sufficient=False,
             results=results,
-            citations=citations,
+            citations=[],
             model_used=model or (DEFAULT_GROQ_MODEL if resolved_provider == "groq" else None),
             error=_sanitize_error_message(str(exc), groq_api_key or get_groq_api_key()),
+            error_kind="rate_limit" if getattr(exc, "status_code", None) == 429 else "general",
             retrieval_time_ms=round(retrieval_ms, 1),
         )
 
@@ -2112,8 +2223,11 @@ def _inject_custom_css() -> None:
             margin-top: 0.55rem !important;
         }
         div[data-testid="stExpander"] summary {
-            font-size: 0.82rem !important;
-            font-weight: 600 !important;
+            font-size: 0.78rem !important;
+            font-weight: 500 !important;
+            color: var(--klh-text-muted) !important;
+        }
+        div[data-testid="stExpander"] summary:hover {
             color: var(--klh-burgundy) !important;
         }
         .klh-evidence-meta {
@@ -2308,19 +2422,18 @@ def _render_citations(st_mod: Any, citations: List[Dict[str, Any]]) -> None:
         return
     pills: List[str] = []
     icon = _svg_icon("file-text", size=13, stroke="#6e0c1b")
-    for c in citations:
-        printed = f" · doc p. {c['printed_page']}" if c.get("printed_page") else ""
+    for c in citations[:MAX_DISPLAY_CITATIONS]:
         sub = f" › {_esc(c['subsection'])}" if c.get("subsection") else ""
         pills.append(
             f"<span class='klh-citation'>"
             f"{icon}"
             f"<span class='klh-citation-page'>PDF p. {c['page_number']}</span>"
-            f"<span>{_esc(c['section'])}{sub}{printed}</span>"
+            f"<span>{_esc(c['section'])}{sub}</span>"
             f"</span>"
         )
     _render_html(
         st_mod,
-        "<div class='klh-cite-heading'>Source Citations</div>"
+        "<div class='klh-cite-heading'>Sources</div>"
         "<div class='klh-citation-wrap'>" + "".join(pills) + "</div>",
     )
 
@@ -2328,17 +2441,16 @@ def _render_citations(st_mod: Any, citations: List[Dict[str, Any]]) -> None:
 def _render_evidence_expander(st_mod: Any, results: List[RetrievalResult]) -> None:
     if not results:
         return
-    with st_mod.expander(f"View source evidence ({len(results)} retrieved passages)"):
+    with st_mod.expander(f"Optional: View source evidence ({len(results)} retrieved passages)"):
         for i, res in enumerate(results, start=1):
             c = res.chunk
-            printed = f" (doc p. {c.printed_page})" if c.printed_page else ""
             sub = f" › {_esc(c.subsection)}" if c.subsection else ""
             matched = _esc(", ".join(res.matched_terms)) if res.matched_terms else "—"
             _render_html(
                 st_mod,
                 f"<div class='klh-evidence-meta'>"
                 f"<strong>#{i}</strong> &bull; <code>{_esc(c.chunk_id)}</code> &bull; "
-                f"<strong>PDF p. {c.page_number}</strong>{printed} &bull; "
+                f"<strong>PDF p. {c.page_number}</strong> &bull; "
                 f"{_esc(c.section)}{sub}<br/>"
                 f"Relevance score <code>{res.score:.3f}</code> &middot; "
                 f"Word TF-IDF <code>{res.word_score:.3f}</code> &middot; "
@@ -2361,8 +2473,12 @@ def _render_evidence_expander(st_mod: Any, results: List[RetrievalResult]) -> No
 
 def _render_assistant_message(st_mod: Any, msg: Dict[str, Any]) -> None:
     with st_mod.chat_message("assistant"):
+        error_kind = msg.get("error_kind")
         if msg.get("error"):
-            badge = "<span class='klh-msg-badge klh-badge-err'>Service Notice</span>"
+            if error_kind == "rate_limit":
+                badge = "<span class='klh-msg-badge klh-badge-warn'>Rate Limited</span>"
+            else:
+                badge = "<span class='klh-msg-badge klh-badge-err'>Service Notice</span>"
         elif msg.get("sufficient"):
             badge = "<span class='klh-msg-badge klh-badge-ok'>Grounded in PDF</span>"
         else:
@@ -2377,7 +2493,10 @@ def _render_assistant_message(st_mod: Any, msg: Dict[str, Any]) -> None:
         )
 
         if msg.get("error"):
-            _render_notice(st_mod, "error", "Unable to Complete Request", msg["error"])
+            if error_kind == "rate_limit":
+                _render_notice(st_mod, "warn", "Please Wait Before Retrying", msg["error"])
+            else:
+                _render_notice(st_mod, "error", "Unable to Complete Request", msg["error"])
         elif msg.get("sufficient"):
             st_mod.markdown(msg["content"])
         else:
@@ -2388,7 +2507,8 @@ def _render_assistant_message(st_mod: Any, msg: Dict[str, Any]) -> None:
                 msg["content"],
             )
 
-        if msg.get("citations"):
+        # Only show Sources when an answer was successfully generated from evidence
+        if not msg.get("error") and msg.get("sufficient") and msg.get("citations"):
             _render_citations(st_mod, msg["citations"])
 
         meta_bits: List[str] = []
@@ -2396,7 +2516,9 @@ def _render_assistant_message(st_mod: Any, msg: Dict[str, Any]) -> None:
             meta_bits.append(f"model: {_esc(msg['model_used'])}")
         if msg.get("retrieval_time_ms") is not None:
             meta_bits.append(f"retrieval: {msg['retrieval_time_ms']:.0f} ms")
-        if msg.get("llm_time_ms"):
+        if msg.get("error"):
+            meta_bits.append("answer generation did not complete")
+        elif msg.get("llm_time_ms"):
             meta_bits.append(f"response: {msg['llm_time_ms'] / 1000:.1f} s")
         if meta_bits:
             _render_html(
@@ -2467,6 +2589,8 @@ def _execute_query(
             "content": response.answer,
             "sufficient": response.sufficient,
             "error": response.error,
+            "error_kind": response.error_kind,
+            "retry_after": response.retry_after,
             "citations": response.citations,
             "results": response.results,
             "model_used": response.model_used,
